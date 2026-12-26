@@ -136,7 +136,7 @@ public class ResourcePathPicker : IObjectUIHandler
         if (!Flags.HasFlag(PathPickerFlags.HideOpenInWindow)) {
             ImGui.BeginDisabled(string.IsNullOrEmpty(currentPath) && ws != null);
             if (ImGui.Button($"{AppIcons.SI_WindowOpenNew}")) {
-                if (ws!.ResourceManager.TryResolveGameFile(currentPath, out var handle)) {
+                if (TryResolveResourcePath(ws!, currentPath, FileFormats, out var handle)) {
                     EditorWindow.CurrentWindow?.AddFileEditor(handle, context);
                 } else {
                     Logger.Warn("Failed to open file " + currentPath);
@@ -214,7 +214,7 @@ public class ResourcePathPicker : IObjectUIHandler
         if (ImGui.BeginPopupContextItem()) {
             if (!string.IsNullOrWhiteSpace(pendingPath) && ImGui.Selectable("Open file")) {
                 ImGui.CloseCurrentPopup();
-                if (workspace.ResourceManager.TryResolveGameFile(currentPath, out var newFileHandle)) {
+                if (TryResolveResourcePath(workspace, currentPath, formats, out var newFileHandle)) {
                     EditorWindow.CurrentWindow?.AddFileEditor(newFileHandle);
                 } else {
                     Logger.Error("Failed to load file: " + currentPath);
@@ -240,7 +240,7 @@ public class ResourcePathPicker : IObjectUIHandler
                 var saveToB = ImGui.Selectable(Lang.Buttons.SaveToBundle);
                 var saveBundleNew = ImGui.Selectable(Lang.Buttons.SaveToBundleNewFile);
                 if (saveToB || saveBundleNew) {
-                    if (workspace.ResourceManager.TryResolveGameFile(currentPath, out var file)) {
+                    if (TryResolveResourcePath(workspace, currentPath, formats, out var file)) {
                         var wnd = EditorWindow.CurrentWindow!;
                         SaveFileToBundle(workspace, file, (savePath, localPath, nativePath) => {
                             if (!file.Save(workspace, savePath)) return false;
@@ -248,7 +248,7 @@ public class ResourcePathPicker : IObjectUIHandler
                             Logger.Info("File saved to " + savePath);
                             delayedSaveCallback?.Invoke(nativePath);
                             return true;
-                        }, useNewTargetPath: saveBundleNew);
+                        }, useNewTargetPath: saveBundleNew, preserveVirtualPath: currentPath);
                     } else {
                         Logger.Error("File could not be found!");
                     }
@@ -293,8 +293,11 @@ public class ResourcePathPicker : IObjectUIHandler
                     ImGui.SetNextWindowSizeConstraints(new Vector2(0, 0), new Vector2(float.MaxValue, 600));
                     ImGui.BeginChild("##contents"u8, new Vector2(0, 0), ImGuiChildFlags.AutoResizeY);
                     bool matchedAny = false;
+                    var shownSuggestions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var suggest in bundleFiles) {
                         var suggestDisplay = flags.HasFlag(PathPickerFlags.UseTargetPath) ? suggest : workspace.Env.GetResourcePath(suggest).ToString();
+                        if (!flags.HasFlag(PathPickerFlags.UseTargetPath)) suggestDisplay = PreserveAtResourcePathPrefix(currentPath, suggestDisplay);
+                        if (!shownSuggestions.Add(suggestDisplay)) continue;
                         if (!string.IsNullOrEmpty(searchFilter) && !suggestDisplay.Contains(searchFilter)) continue;
                         if (flags.HasFlag(PathPickerFlags.IsPathForIngame) && suggestDisplay.StartsWith("streaming/", StringComparison.OrdinalIgnoreCase)) continue;
 
@@ -346,6 +349,254 @@ public class ResourcePathPicker : IObjectUIHandler
         return changed;
     }
 
+    internal static bool TryResolveResourcePath(ContentWorkspace workspace, string path, KnownFileFormats[] formats, out FileHandle file)
+    {
+        file = null!;
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        if (TryResolveEnglishWwiseBankVariant(workspace, path, formats, out file)) return true;
+        if (TryResolveStreamingWwisePackage(workspace, path, formats, out file)) return true;
+        if (workspace.ResourceManager.TryResolveGameFile(path, out file)) return true;
+
+        var filename = Path.GetFileName(path.Replace('\\', '/'));
+        if (string.IsNullOrWhiteSpace(filename)) return false;
+        var bundle = workspace.CurrentBundle;
+        if (bundle?.HasFiles == true) {
+            var matchingTargets = workspace.ResourceManager.GetBundleFilesByFormats(formats)
+                .Where(target => string.Equals(Path.GetFileName(target.Replace('\\', '/')), filename, StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (matchingTargets.Length == 1
+                && bundle.TryFindResource(matchingTargets[0], out _, out var localPath)) {
+                var bundleFilePath = workspace.BundleManager.ResolvePathToBundleFile(bundle, localPath);
+                if (workspace.ResourceManager.TryGetOrLoadFile(bundleFilePath, out var bundleFile)
+                    && bundleFile.IsInBundle(workspace, bundle)) {
+                    file = bundleFile;
+                    return true;
+                }
+            }
+        }
+
+        var openFiles = workspace.ResourceManager.GetOpenFiles()
+            .Where(handle => formats.Contains(handle.Format.format))
+            .Distinct()
+            .ToArray();
+        var exactMatches = openFiles.Where(handle =>
+            PathEquals(path, handle.TargetPath) || PathEquals(path, handle.Filepath)).ToArray();
+        if (exactMatches.Length == 1) {
+            file = exactMatches[0];
+            return true;
+        }
+
+        var filenameMatches = openFiles.Where(handle => string.Equals(
+            Path.GetFileName((handle.TargetPath ?? handle.Filepath).Replace('\\', '/')),
+            filename,
+            StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (filenameMatches.Length == 1) {
+            file = filenameMatches[0];
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryResolveEnglishWwiseBankVariant(ContentWorkspace workspace, string path, KnownFileFormats[] formats, out FileHandle file)
+    {
+        file = null!;
+        if (!formats.Contains(KnownFileFormats.SoundBank)) return false;
+        var requestedFilename = Path.GetFileName(path.Replace('\\', '/'));
+        var requestedMarker = GetWwiseBankExtensionIndex(requestedFilename, out var requestedExtension);
+        if (requestedMarker < 0 || requestedMarker + requestedExtension.Length != requestedFilename.Length) return false;
+
+        var bundle = workspace.CurrentBundle;
+        var requestedStem = requestedFilename[..(requestedMarker + requestedExtension.Length)];
+        if (bundle?.HasFiles == true) {
+            var englishTargets = workspace.ResourceManager.GetBundleFilesByFormats(KnownFileFormats.SoundBank)
+            .Select(target => new { Target = target, Filename = Path.GetFileName(target.Replace('\\', '/')) })
+            .Where(item => {
+                var marker = GetWwiseBankExtensionIndex(item.Filename, out var extension);
+                return marker >= 0
+                    && string.Equals(item.Filename[..(marker + extension.Length)], requestedStem, StringComparison.OrdinalIgnoreCase)
+                    && TryGetEnglishBankLanguagePriority(item.Filename, marker + extension.Length, out _);
+            })
+            .Select(item => {
+                var marker = GetWwiseBankExtensionIndex(item.Filename, out var extension);
+                TryGetEnglishBankLanguagePriority(item.Filename, marker + extension.Length, out var priority);
+                return (item.Target, Priority: priority);
+            })
+            .OrderBy(item => item.Priority)
+            .ThenBy(item => item.Target, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+            foreach (var candidate in englishTargets) {
+                if (!bundle.TryFindResource(candidate.Target, out _, out var localPath)) continue;
+                var bundleFilePath = workspace.BundleManager.ResolvePathToBundleFile(bundle, localPath);
+                if (!workspace.ResourceManager.TryGetOrLoadFile(bundleFilePath, out var bundleFile)
+                    || !bundleFile.IsInBundle(workspace, bundle)) continue;
+                file = bundleFile;
+                return true;
+            }
+        }
+
+        // If the path is a language-neutral reference and no English bank was found in
+        // the active Bundle, try the game's own indexed language variants before the
+        // generic resolver picks the first locale (which may be German, Japanese, etc.).
+        var englishGameVariants = workspace.Env.FindPossibleFilepaths(path)
+            .Select(candidate => {
+                var filename = Path.GetFileName(candidate.Replace('\\', '/'));
+                var marker = GetWwiseBankExtensionIndex(filename, out var extension);
+                return (Path: candidate, Filename: filename, Marker: marker, Extension: extension);
+            })
+            .Where(candidate => candidate.Marker >= 0
+                && string.Equals(candidate.Filename[..(candidate.Marker + candidate.Extension.Length)], requestedStem, StringComparison.OrdinalIgnoreCase)
+                && TryGetEnglishBankLanguagePriority(candidate.Filename, candidate.Marker + candidate.Extension.Length, out _))
+            .Select(candidate => {
+                TryGetEnglishBankLanguagePriority(candidate.Filename, candidate.Marker + candidate.Extension.Length, out var priority);
+                return (candidate.Path, Priority: priority);
+            })
+            .OrderBy(candidate => candidate.Priority)
+            .ThenBy(candidate => candidate.Path, StringComparer.OrdinalIgnoreCase);
+        foreach (var candidate in englishGameVariants) {
+            if (workspace.ResourceManager.TryResolveGameFile(candidate.Path, out file)) return true;
+        }
+        return false;
+    }
+
+    private static bool TryResolveStreamingWwisePackage(ContentWorkspace workspace, string path, KnownFileFormats[] formats, out FileHandle file)
+    {
+        file = null!;
+        if (!formats.Contains(KnownFileFormats.SoundPackage)) return false;
+
+        var requestedFilename = Path.GetFileName(path.Replace('\\', '/'));
+        var packageMarker = GetWwisePackageExtensionIndex(requestedFilename, out var packageExtension);
+        if (packageMarker < 0 || packageMarker + packageExtension.Length != requestedFilename.Length) return false;
+        var requestedStem = requestedFilename[..(packageMarker + packageExtension.Length)];
+
+        var bundle = workspace.CurrentBundle;
+        if (bundle?.HasFiles == true) {
+            var bundleCandidates = workspace.ResourceManager.GetBundleFilesByFormats(KnownFileFormats.SoundPackage)
+                .Where(target => IsStreamingWwisePath(target)
+                    && HasWwiseResourceStem(Path.GetFileName(target.Replace('\\', '/')), requestedStem, GetWwisePackageExtensionIndex))
+                .OrderBy(target => GetWwiseLanguagePriority(Path.GetFileName(target.Replace('\\', '/'))))
+                .ThenBy(target => target, StringComparer.OrdinalIgnoreCase);
+            foreach (var target in bundleCandidates) {
+                if (!bundle.TryFindResource(target, out _, out var localPath)) continue;
+                var bundleFilePath = workspace.BundleManager.ResolvePathToBundleFile(bundle, localPath);
+                if (!workspace.ResourceManager.TryGetOrLoadFile(bundleFilePath, out var bundleFile)
+                    || !bundleFile.IsInBundle(workspace, bundle)) continue;
+                file = bundleFile;
+                return true;
+            }
+        }
+
+        // The game file index contains the streaming package separately from compressed
+        // PCK-like files under Sound/. Resolve only the Streaming/Sound copy here.
+        var gameCandidates = (workspace.Env.ListFile?.Files ?? Array.Empty<string>())
+            .Where(target => IsStreamingWwisePath(target)
+                && PathUtils.ParseFileFormat(target).format == KnownFileFormats.SoundPackage
+                && HasWwiseResourceStem(Path.GetFileName(target.Replace('\\', '/')), requestedStem, GetWwisePackageExtensionIndex))
+            .OrderBy(target => GetWwiseLanguagePriority(Path.GetFileName(target.Replace('\\', '/'))))
+            .ThenBy(target => target, StringComparer.OrdinalIgnoreCase);
+        foreach (var candidate in gameCandidates) {
+            if (workspace.ResourceManager.TryResolveGameFile(candidate, out file)) return true;
+        }
+        return false;
+    }
+
+    private delegate int WwiseExtensionIndex(string filename, out string extension);
+
+    private static bool HasWwiseResourceStem(string filename, string requestedStem, WwiseExtensionIndex extensionIndex)
+    {
+        var marker = extensionIndex(filename, out var extension);
+        return marker >= 0
+            && string.Equals(filename[..(marker + extension.Length)], requestedStem, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int GetWwisePackageExtensionIndex(string filename, out string extension)
+    {
+        var spckIndex = filename.IndexOf(".spck", StringComparison.OrdinalIgnoreCase);
+        var pckIndex = filename.IndexOf(".pck", StringComparison.OrdinalIgnoreCase);
+        if (spckIndex >= 0 && (pckIndex < 0 || spckIndex <= pckIndex)) {
+            extension = ".spck";
+            return spckIndex;
+        }
+        if (pckIndex >= 0) {
+            extension = ".pck";
+            return pckIndex;
+        }
+        extension = string.Empty;
+        return -1;
+    }
+
+    private static int GetWwiseLanguagePriority(string filename)
+    {
+        var marker = GetWwisePackageExtensionIndex(filename, out var extension);
+        if (marker < 0) marker = GetWwiseBankExtensionIndex(filename, out extension);
+        if (marker < 0) return int.MaxValue;
+        var suffixStart = marker + extension.Length;
+        if (TryGetEnglishBankLanguagePriority(filename, suffixStart, out var englishPriority)) return englishPriority;
+        return suffixStart == filename.Length ? 2 : 3;
+    }
+
+    private static bool IsStreamingWwisePath(string path)
+    {
+        var normalized = path.Replace('\\', '/');
+        return normalized.StartsWith("streaming/", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("/streaming/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int GetWwiseBankExtensionIndex(string filename, out string extension)
+    {
+        var sbnkIndex = filename.IndexOf(".sbnk", StringComparison.OrdinalIgnoreCase);
+        var bnkIndex = filename.IndexOf(".bnk", StringComparison.OrdinalIgnoreCase);
+        if (sbnkIndex >= 0 && (bnkIndex < 0 || sbnkIndex <= bnkIndex)) {
+            extension = ".sbnk";
+            return sbnkIndex;
+        }
+        if (bnkIndex >= 0) {
+            extension = ".bnk";
+            return bnkIndex;
+        }
+        extension = string.Empty;
+        return -1;
+    }
+
+    private static bool TryGetEnglishBankLanguagePriority(string filename, int suffixStart, out int priority)
+    {
+        var suffix = filename[suffixStart..];
+        if (suffix.EndsWith(".en", StringComparison.OrdinalIgnoreCase)) {
+            priority = 0;
+            return true;
+        }
+        if (System.Text.RegularExpressions.Regex.IsMatch(suffix, @"\.en[-_][a-z0-9]+$", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant)) {
+            priority = 1;
+            return true;
+        }
+        priority = int.MaxValue;
+        return false;
+    }
+
+    private static bool PathEquals(string path, string? candidate)
+        => !string.IsNullOrWhiteSpace(candidate)
+            && string.Equals(path.Replace('\\', '/'), candidate.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase);
+
+    private static string PreserveAtResourcePathPrefix(string currentPath, string suggestedPath)
+    {
+        if (currentPath.Length == 0 || currentPath[0] != '@' || suggestedPath.Length == 0 || suggestedPath[0] == '@') return suggestedPath;
+
+        var currentRelative = currentPath[1..].Replace('\\', '/');
+        var suggestion = suggestedPath.Replace('\\', '/');
+        var currentSlash = currentRelative.LastIndexOf('/');
+        var suggestionSlash = suggestion.LastIndexOf('/');
+        if (currentSlash > 0 && suggestionSlash > 0
+            && currentRelative[..currentSlash].Equals(suggestion[..suggestionSlash], StringComparison.OrdinalIgnoreCase)) {
+            // Keep the exact @-prefixed directory spelling while using the suggested filename.
+            return "@" + currentRelative[..currentSlash] + suggestion[suggestionSlash..];
+        }
+
+        // Some RE games use different @-prefixed resource roots (for example, @_chainsaw/).
+        // Carry the marker over for resource suggestions regardless of the game's path prefix.
+        return "@" + suggestion;
+    }
+
     private void ApplyPathChange(UIContext context, string newPath, WindowBase? window = null)
     {
         newPath = newPath.NormalizeFilepath();
@@ -388,7 +639,7 @@ public class ResourcePathPicker : IObjectUIHandler
         });
     }
 
-    public static void SaveFileToBundle(ContentWorkspace workspace, FileHandle file, BundleSaveFileCallback saveCallback, bool closeFile = true, bool useNewTargetPath = false)
+    public static void SaveFileToBundle(ContentWorkspace workspace, FileHandle file, BundleSaveFileCallback saveCallback, bool closeFile = true, bool useNewTargetPath = false, string? preserveVirtualPath = null)
     {
         var bundle = workspace.CurrentBundle;
         if (bundle == null) {
@@ -447,6 +698,12 @@ public class ResourcePathPicker : IObjectUIHandler
             if (bundle.TryFindResourceByLocalPath(localFilepath, out var previousListing) && previousListing.Target != targetFilepath) {
                 Logger.Info($"File is already stored in the bundle.json. Re-using existing file's target path.");
                 targetFilepath = previousListing.Target;
+            }
+
+            // Saving a referenced bank from the path picker's context menu must keep
+            // its virtual @ path, even when the physical Bundle target omits it.
+            if (!useNewTargetPath && preserveVirtualPath?.StartsWith('@') == true && !targetFilepath.StartsWith('@')) {
+                targetFilepath = PreserveAtResourcePathPrefix(preserveVirtualPath, targetFilepath);
             }
 
             if (!saveCallback.Invoke(path, localFilepath, targetFilepath)) {

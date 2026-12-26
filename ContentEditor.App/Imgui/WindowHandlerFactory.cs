@@ -362,6 +362,10 @@ public static class WindowHandlerFactory
 
     public static IWindowHandler? CreateFileResourceHandler(ContentWorkspace env, FileHandle file, UIContext? openContext = null)
     {
+        if (WwiseAudioFileEditor.TryCreate(env, file, out var wwiseEditor)) {
+            return wwiseEditor;
+        }
+
         switch (file.Format.format) {
             case KnownFileFormats.UserData:
                 return new UserDataFileEditor(env, file);

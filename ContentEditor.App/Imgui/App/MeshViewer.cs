@@ -10,8 +10,10 @@ using ContentPatcher;
 using ReeLib;
 using ReeLib.Common;
 using ReeLib.Mesh;
+using ReeLib.Mot;
 using ReeLib.via;
 using System.Numerics;
+using System.Globalization;
 using System.Text.Json;
 
 namespace ContentEditor.App;
@@ -32,6 +34,21 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
     public Animator? PrimaryAnimator => meshContexts.FirstOrDefault()?.Animator;
     public IEnumerable<Animator> Animators => meshContexts.Select(m => m.Animator!).Where(a => a != null);
     private float playbackSpeed = 1.0f;
+    private bool wwiseAnimationAudioEnabled;
+    private WwiseAnimationAudioPreview? wwiseAnimationAudioPreview;
+    private CancellationTokenSource? wwiseAudioPreparationCancellation;
+    private int wwiseAudioPreparationGeneration;
+    private string wwiseAudioStatus = "Wwise audio off";
+    private WwiseAnimationAudioMode wwiseAnimationAudioMode = WwiseAnimationAudioMode.All;
+    private readonly Dictionary<string, WwiseSourceMixProfile> wwiseSourceMixProfiles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<ReeLib.Clip.NoHermiteKey, string> wwiseTriggerEditBuffers = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ReeLib.Clip.NoHermiteKey, string> wwiseTriggerSourceSnapshots = new(ReferenceEqualityComparer.Instance);
+    private MotFile? lastWwiseMixMotion;
+    private bool wwiseMappedTriggerFilter = true;
+    private bool wwiseAudioWasPlayingBeforeSeek;
+    private bool wwiseKeyRefreshPending;
+    private float wwiseKeyRefreshDelay;
+    private int lastWwiseTriggerKeySignature;
     private static readonly float[] PlaybackSpeeds =
     {
         0.05f,
@@ -84,6 +101,7 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
     {
         Objects,
         Animations,
+        WwiseMix,
     }
     private OutlinerTab outlinerTab = OutlinerTab.Objects;
     private float outlinerWidth;
@@ -270,7 +288,7 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
             isSynced = false;
         }
 
-        if (outlinerTab == OutlinerTab.Animations) {
+        if (outlinerTab is OutlinerTab.Animations or OutlinerTab.WwiseMix) {
             if (!isSynced) ShowPlaybackControls(meshComponent, overlayLeftOffset, overlayRightPanelWidth);
         }
 
@@ -381,12 +399,27 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
                 outlinerTab = OutlinerTab.Animations;
                 ImGui.EndTabItem();
             }
+            if (wwiseAnimationAudioEnabled && ImGui.BeginTabItem("Wwise Mix")) {
+                ImGui.Spacing();
+                outlinerTab = OutlinerTab.WwiseMix;
+                ImGui.EndTabItem();
+            }
             ImGui.EndTabBar();
         }
         ImGui.BeginChild("##OutlinerTabList", new Vector2(size.X - ImGui.GetStyle().ScrollbarSize - ImGui.GetStyle().WindowPadding.X , 0));
         switch (outlinerTab) {
             case OutlinerTab.Objects: ShowOutlinerTabObjects(); break;
             case OutlinerTab.Animations: ShowOutlinerTabAnimations(); break;
+            case OutlinerTab.WwiseMix:
+                if (!wwiseAnimationAudioEnabled) {
+                    outlinerTab = OutlinerTab.Animations;
+                    ShowOutlinerTabAnimations();
+                    break;
+                }
+                if (ShowOutlinerTabWwiseMix() && (PrimaryAnimator?.IsPlaying == true || wwiseAudioPreparationCancellation != null)) {
+                    ScheduleWwiseAudioRefresh();
+                }
+                break;
         }
         ImGui.EndChild();
         ImGui.EndChild();
@@ -1685,7 +1718,8 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
         var playbackOffset = 85 * UI.UIScale;
         var playbackPadding = style.WindowPadding.X * 2;
         var timestamp = $"{animator.CurrentTime:0.00} / {animator.TotalTime:0.00} ({animator.CurrentFrame:000} / {animator.TotalFrames:000})";
-        var playbackOverlaySize = ImGui.CalcTextSize(Lang.MeshViewer.Button_AnimatorAuto) + ImGui.CalcTextSize(timestamp) + new Vector2((ImGui.CalcTextSize($"{AppIcons.SI_GenericClose}").X + playbackPadding + style.ItemInnerSpacing.X) * 5, 0);
+        const float audioStatusWidth = 150;
+        var playbackOverlaySize = ImGui.CalcTextSize(Lang.MeshViewer.Button_AnimatorAuto) + ImGui.CalcTextSize(timestamp) + new Vector2((ImGui.CalcTextSize($"{AppIcons.SI_GenericClose}").X + playbackPadding + style.ItemInnerSpacing.X) * 5 + audioStatusWidth * UI.UIScale, 0);
 
         if (AppConfig.Instance.UseFullscreenAnimPlayback) {
             ImGui.SetCursorPos(new Vector2(20 + leftOffset, ImGui.GetWindowHeight() - style.WindowPadding.Y - playbackOffset));
@@ -1697,12 +1731,15 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
         var flags = ImGuiChildFlags.AlwaysUseWindowPadding | ImGuiChildFlags.Borders | ImGuiChildFlags.AutoResizeY | ImGuiChildFlags.AlwaysAutoResize;
         var playbackWidth = AppConfig.Instance.UseFullscreenAnimPlayback ? ImGui.GetContentRegionAvail().X - outlinerW - style.FramePadding.X * 2 : playbackOverlaySize.X + 50;
         ImGui.BeginChild("PlaybackControls", new Vector2(playbackWidth, playbackH), flags);
-        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + 4);
+        var speedBeforeControls = playbackSpeed;
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + 1 * UI.UIScale);
         if (ImGui.Button((animator.IsPlaying ? $"{AppIcons.Pause}" : $"{AppIcons.Play}")) || ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) && AppConfig.Instance.Key_MeshViewer_PauseAnim.Get().IsPressed() && !ImGui.GetIO().WantCaptureKeyboard) {
             if (animator.IsPlaying) {
+                StopWwiseAudioPreparation();
                 foreach (var c in meshContexts) c.Animator?.Pause();
             } else {
-                foreach (var c in meshContexts) c.Animator?.Play();
+                if (wwiseAnimationAudioEnabled) StartWwiseAudioAtCurrentFrame();
+                else foreach (var c in meshContexts) c.Animator?.Play();
             }
         }
         ImguiHelpers.Tooltip(animator.IsPlaying ? Lang.MeshViewer.Tooltip_AnimatorPause : Lang.MeshViewer.Tooltip_AnimatorPlay);
@@ -1710,7 +1747,10 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
         ImGui.SameLine();
         using (var _ = ImguiHelpers.Disabled(animator.CurrentTime == 0)) {
             if (ImGui.Button($"{AppIcons.SeekStart}")) {
+                var resume = animator.IsPlaying;
+                StopWwiseAudioPreparation();
                 foreach (var c in meshContexts) c.Animator?.Restart();
+                if (wwiseAnimationAudioEnabled && resume) StartWwiseAudioAtCurrentFrame();
             }
         }
         ImguiHelpers.Tooltip(Lang.MeshViewer.Tooltip_AnimatorRestart);
@@ -1719,6 +1759,7 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
         using (var _ = ImguiHelpers.Disabled(!animator.IsPlaying && !animator.IsActive)) {
             ImGui.PushStyleColor(ImGuiCol.Text, Colors.IconTertiary);
             if (ImGui.Button($"{AppIcons.Stop}")) {
+                StopWwiseAudioPreparation();
                 foreach (var c in meshContexts) c.Animator?.Stop();
             }
             ImGui.PopStyleColor();
@@ -1728,6 +1769,8 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
         ImGui.SameLine();
         using (var _ = ImguiHelpers.Disabled(!animator.IsActive)) {
             if (ImGui.Button($"{AppIcons.Previous}") || ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) && AppConfig.Instance.Key_MeshViewer_PrevAnimFrame.Get().IsPressed()) {
+                var resume = wwiseAnimationAudioEnabled && animator.IsPlaying;
+                StopWwiseAudioPreparation();
                 foreach (var c in meshContexts) {
                     var anim = c.Animator;
                     if (anim == null) continue;
@@ -1735,6 +1778,7 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
                     anim.Seek((anim.CurrentFrame - 1) * anim.FrameDuration);
                     anim.Update(0);
                 }
+                if (resume) StartWwiseAudioAtCurrentFrame();
             }
         }
         ImguiHelpers.Tooltip(Lang.MeshViewer.Tooltip_AnimatorPrevFrame);
@@ -1742,6 +1786,8 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
         ImGui.SameLine();
         using (var _ = ImguiHelpers.Disabled(!animator.IsActive)) {
             if (ImGui.Button($"{AppIcons.Next}") || ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) && AppConfig.Instance.Key_MeshViewer_NextAnimFrame.Get().IsPressed()) {
+                var resume = wwiseAnimationAudioEnabled && animator.IsPlaying;
+                StopWwiseAudioPreparation();
                 foreach (var c in meshContexts) {
                     var anim = c.Animator;
                     if (anim == null) continue;
@@ -1749,6 +1795,7 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
                     anim.Seek((anim.CurrentFrame + 1) * anim.FrameDuration);
                     anim.Update(0);
                 }
+                if (resume) StartWwiseAudioAtCurrentFrame();
             }
         }
         ImguiHelpers.Tooltip(Lang.MeshViewer.Tooltip_AnimatorNextFrame);
@@ -1756,13 +1803,33 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
         ImguiHelpers.ToggleButton(Lang.MeshViewer.Button_AnimatorAuto.String, ref isAutoplayNextAnimation, Colors.IconActive);
         ImguiHelpers.Tooltip(Lang.MeshViewer.Tooltip_AnimatorAutoplay);
         ImGui.SameLine();
-        ImGui.SetCursorPosY(ImGui.GetCursorPosY() - 6);
         ImGui.Text(timestamp);
+        ImGui.SameLine();
+        if (ImGui.Checkbox("Wwise audio", ref wwiseAnimationAudioEnabled)) {
+            if (wwiseAnimationAudioEnabled) {
+                if (animator.IsPlaying) StartWwiseAudioAtCurrentFrame();
+                else wwiseAudioStatus = "Ready when animation starts";
+            } else {
+                StopWwiseAudioPreparation();
+                if (outlinerTab == OutlinerTab.WwiseMix) outlinerTab = OutlinerTab.Animations;
+                wwiseAudioStatus = "Wwise audio off";
+            }
+        }
+        ImGui.SameLine();
+        ImGui.TextColored(Colors.Faded, GetCompactWwiseAudioStatus());
+        if (wwiseAnimationAudioEnabled) {
+            wwiseAnimationAudioPreview ??= new WwiseAnimationAudioPreview(Workspace);
+        }
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + 2 * UI.UIScale);
         var playbackSpeedW = 75 * UI.UIScale;
         using (var _ = ImguiHelpers.Disabled(!animator.IsActive)) {
             int frame = animator.CurrentFrame;
             ImGui.SetNextItemWidth(AppConfig.Instance.UseFullscreenAnimPlayback ? ImGui.GetContentRegionAvail().X - style.ItemSpacing.X - playbackSpeedW : playbackWidth - playbackSpeedW - style.ItemSpacing.X - style.WindowPadding.X *2);
             if (ImGui.SliderInt("##AnimFrameSlider", ref frame, 0, animator.TotalFrames)) {
+                if (wwiseAnimationAudioEnabled && !wwiseAudioWasPlayingBeforeSeek) {
+                    wwiseAudioWasPlayingBeforeSeek = animator.IsPlaying;
+                    if (wwiseAudioWasPlayingBeforeSeek) StopWwiseAudioPreparation();
+                }
                 foreach (var c in meshContexts) {
                     var anim = c.Animator;
                     if (anim == null) continue;
@@ -1773,6 +1840,10 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
                     anim.Seek(frame * anim.FrameDuration);
                     anim.Update(0);
                 }
+            }
+            if (ImGui.IsItemDeactivatedAfterEdit() && wwiseAudioWasPlayingBeforeSeek) {
+                wwiseAudioWasPlayingBeforeSeek = false;
+                StartWwiseAudioAtCurrentFrame();
             }
         }
         ImGui.SameLine();
@@ -1799,6 +1870,8 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
         ImguiHelpers.Tooltip(Lang.MeshViewer.Tooltip_AnimatorPLaybackSpeed);
         ImGui.EndChild();
         ImGui.PopStyleColor();
+
+        if (wwiseAnimationAudioEnabled && animator.IsPlaying && speedBeforeControls != playbackSpeed) StartWwiseAudioAtCurrentFrame();
 
         if (animator.IsPlaying && UpdateAnimData()) {
             var delta = Time.Delta * playbackSpeed;
@@ -1829,6 +1902,316 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
                 c.Animator?.Update(0);
             }
         }
+
+        if (wwiseAnimationAudioEnabled && animator.ActiveMotion != null) {
+            var keySignature = WwiseAnimationAudioPreview.GetTriggerKeySignature(animator.ActiveMotion);
+            if (keySignature != lastWwiseTriggerKeySignature) {
+                lastWwiseTriggerKeySignature = keySignature;
+                if (animator.IsPlaying || wwiseKeyRefreshPending || wwiseAudioPreparationCancellation != null) {
+                    if (!wwiseKeyRefreshPending) {
+                        StopWwiseAudioPreparation(clearKeyRefresh: false);
+                        foreach (var context in meshContexts) context.Animator?.Pause();
+                        wwiseKeyRefreshPending = true;
+                    }
+                    wwiseKeyRefreshDelay = 0.28f;
+                    wwiseAudioStatus = "Trigger Keys changed · updating audio…";
+                }
+            }
+            if (wwiseKeyRefreshPending) {
+                wwiseKeyRefreshDelay -= Time.Delta;
+                if (wwiseKeyRefreshDelay <= 0) StartWwiseAudioAtCurrentFrame();
+            }
+        }
+    }
+
+    private bool ShowOutlinerTabWwiseMix()
+    {
+        var changed = false;
+        var activeMotion = PrimaryAnimator?.ActiveMotion;
+        if (!ReferenceEquals(activeMotion, lastWwiseMixMotion)) {
+            wwiseTriggerEditBuffers.Clear();
+            wwiseTriggerSourceSnapshots.Clear();
+            lastWwiseMixMotion = activeMotion;
+        }
+        var preview = wwiseAnimationAudioPreview ??= new WwiseAnimationAudioPreview(Workspace);
+        var sources = preview.GetTriggerSources();
+        ImGui.TextDisabled($"{sources.Count} trigger source(s) · adjust type and level for each WEL/.user.2 file.");
+
+        var modeLabel = wwiseAnimationAudioMode switch {
+            WwiseAnimationAudioMode.VoiceOnly => "VO only",
+            WwiseAnimationAudioMode.SfxOnly => "SFX only",
+            _ => "All triggers",
+        };
+        ImGui.SetNextItemWidth(128 * UI.UIScale);
+        if (ImGui.BeginCombo("Play", modeLabel)) {
+            foreach (var option in Enum.GetValues<WwiseAnimationAudioMode>()) {
+                var label = option switch {
+                    WwiseAnimationAudioMode.VoiceOnly => "VO only",
+                    WwiseAnimationAudioMode.SfxOnly => "SFX only",
+                    _ => "All triggers",
+                };
+                if (ImGui.Selectable(label, wwiseAnimationAudioMode == option)) {
+                    wwiseAnimationAudioMode = option;
+                    changed = true;
+                }
+                if (wwiseAnimationAudioMode == option) ImGui.SetItemDefaultFocus();
+            }
+            ImGui.EndCombo();
+        }
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Refresh Trigger List")) {
+            preview.RefreshEventMappings();
+            sources = preview.GetTriggerSources();
+            changed = true;
+        }
+        ImGui.Separator();
+        ImGui.TextDisabled("Set each source to VO or SFX; Other plays in All triggers only.");
+
+        if (sources.Count == 0) {
+            ImGui.TextColored(Colors.Faded, "No WEL or .user.2 trigger sources found in the active Bundle.");
+        } else if (ImGui.BeginTable("##WwiseMixSources", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.SizingStretchProp)) {
+            ImGui.TableSetupColumn("Source", ImGuiTableColumnFlags.WidthStretch, 0.48f);
+            ImGui.TableSetupColumn("Type", ImGuiTableColumnFlags.WidthStretch, 0.22f);
+            ImGui.TableSetupColumn("Volume", ImGuiTableColumnFlags.WidthStretch, 0.30f);
+            ImGui.TableHeadersRow();
+            foreach (var source in sources) {
+                if (!wwiseSourceMixProfiles.TryGetValue(source.Id, out var profile)) {
+                    profile = new WwiseSourceMixProfile(source.DefaultKind, 0.5f);
+                    wwiseSourceMixProfiles[source.Id] = profile;
+                }
+                ImGui.PushID(source.Id);
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                ImGui.Text(source.DisplayName);
+                ImguiHelpers.Tooltip(source.Id);
+                ImGui.TableNextColumn();
+                ImGui.SetNextItemWidth(-1);
+                if (ImGui.BeginCombo("##SourceType", GetWwiseSourceKindLabel(profile.Kind))) {
+                    foreach (var kind in Enum.GetValues<WwiseAudioSourceKind>()) {
+                        var label = GetWwiseSourceKindLabel(kind);
+                        if (ImGui.Selectable(label, profile.Kind == kind)) {
+                            profile = profile with { Kind = kind };
+                            wwiseSourceMixProfiles[source.Id] = profile;
+                            changed = true;
+                        }
+                        if (profile.Kind == kind) ImGui.SetItemDefaultFocus();
+                    }
+                    ImGui.EndCombo();
+                }
+                ImGui.TableNextColumn();
+                ImGui.SetNextItemWidth(-1);
+                var gainPercent = profile.Gain * 100f;
+                if (ImGui.SliderFloat("##SourceGain", ref gainPercent, 0f, 100f, "%.0f%%")) {
+                    profile = profile with { Gain = gainPercent / 100f };
+                    wwiseSourceMixProfiles[source.Id] = profile;
+                    changed = true;
+                }
+                ImGui.PopID();
+            }
+            ImGui.EndTable();
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        var animator = PrimaryAnimator;
+        var motion = animator?.ActiveMotion;
+        ImGui.TextDisabled("TriggerIDs in the selected animation");
+        if (motion == null) {
+            ImGui.TextDisabled("Select an animation to view its TriggerIDs.");
+        } else if (animator?.File == null) {
+            ImGui.TextDisabled("The animation source is not available for editing.");
+        } else {
+            ImGui.Checkbox("Only show TriggerIDs mapped in active Bundle", ref wwiseMappedTriggerFilter);
+            var triggerKeys = preview.GetEditableAnimationTriggerKeys(motion, wwiseMappedTriggerFilter);
+            if (triggerKeys.Count == 0) {
+                ImGui.TextDisabled(wwiseMappedTriggerFilter
+                    ? "No mapped TriggerIDs found. Turn off the filter to show every TriggerID in this animation."
+                    : "No supported TriggerIDs found in this animation.");
+            } else if (ImGui.BeginTable("##WwiseMixTriggerIDs", 4, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.SizingStretchProp)) {
+                ImGui.TableSetupColumn("Frame", ImGuiTableColumnFlags.WidthFixed, 58 * UI.UIScale);
+                ImGui.TableSetupColumn("TriggerID", ImGuiTableColumnFlags.WidthStretch, 1f);
+                ImGui.TableSetupColumn("Type", ImGuiTableColumnFlags.WidthFixed, 62 * UI.UIScale);
+                ImGui.TableSetupColumn("EventID", ImGuiTableColumnFlags.WidthFixed, 126 * UI.UIScale);
+                ImGui.TableHeadersRow();
+                var triggerRowIndex = 0;
+                foreach (var trigger in triggerKeys) {
+                    ImGui.PushID(triggerRowIndex++);
+                    ImGui.TableNextRow();
+                    ImGui.TableNextColumn();
+                    ImGui.Text(trigger.Frame.ToString("0.###"));
+                    ImGui.TableNextColumn();
+                    if (trigger.Type == ReeLib.Clip.PropertyType.Str16 && trigger.Key.Value is string str16Value) {
+                        if (!wwiseTriggerEditBuffers.TryGetValue(trigger.Key, out var editValue)
+                            || !wwiseTriggerSourceSnapshots.TryGetValue(trigger.Key, out var previousSourceValue)
+                            || !string.Equals(previousSourceValue, str16Value, StringComparison.Ordinal)) {
+                            editValue = str16Value;
+                            wwiseTriggerEditBuffers[trigger.Key] = editValue;
+                            wwiseTriggerSourceSnapshots[trigger.Key] = str16Value;
+                        }
+                        ImGui.SetNextItemWidth(-1);
+                        var enterPressed = ImGui.InputText("##TriggerID", ref editValue, 256, ImGuiInputTextFlags.EnterReturnsTrue);
+                        wwiseTriggerEditBuffers[trigger.Key] = editValue;
+                        if (ImGui.IsItemDeactivatedAfterEdit() || enterPressed) {
+                            var oldValue = trigger.Key.Value;
+                            if (!Equals(oldValue, editValue)) {
+                                RecordWwiseTriggerKeyEdit(trigger.Key, oldValue, editValue, animator.File!);
+                                changed = true;
+                            }
+                        }
+                        if (ImGui.BeginPopupContextItem("##TriggerIDContext")) {
+                            if (ImGui.Selectable("Copy UTF-16 hash")) {
+                                var hash = MurMur3HashUtils.GetHash(editValue);
+                                EditorWindow.CurrentWindow?.CopyToClipboard(hash.ToString(), $"Copied hash: {hash}");
+                                ImGui.CloseCurrentPopup();
+                            }
+                            ImGui.EndPopup();
+                        }
+                    } else if (trigger.Type == ReeLib.Clip.PropertyType.U32 && trigger.Key.Value is uint u32Value) {
+                        var originalText = u32Value.ToString(CultureInfo.InvariantCulture);
+                        if (!wwiseTriggerEditBuffers.TryGetValue(trigger.Key, out var editValue)
+                            || !wwiseTriggerSourceSnapshots.TryGetValue(trigger.Key, out var previousSourceValue)
+                            || !string.Equals(previousSourceValue, originalText, StringComparison.Ordinal)) {
+                            editValue = originalText;
+                            wwiseTriggerEditBuffers[trigger.Key] = editValue;
+                            wwiseTriggerSourceSnapshots[trigger.Key] = originalText;
+                        }
+                        ImGui.SetNextItemWidth(-1);
+                        var enterPressed = ImGui.InputText("##TriggerID", ref editValue, 16, ImGuiInputTextFlags.EnterReturnsTrue);
+                        wwiseTriggerEditBuffers[trigger.Key] = editValue;
+                        if (ImGui.IsItemDeactivatedAfterEdit() || enterPressed) {
+                            if (uint.TryParse(editValue, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedValue)) {
+                                var oldValue = trigger.Key.Value;
+                                if (!Equals(oldValue, parsedValue)) {
+                                    RecordWwiseTriggerKeyEdit(trigger.Key, oldValue, parsedValue, animator.File!);
+                                    changed = true;
+                                }
+                            }
+                            wwiseTriggerEditBuffers[trigger.Key] = trigger.Key.Value?.ToString() ?? originalText;
+                        }
+                    } else {
+                        ImGui.TextDisabled("Unsupported value");
+                    }
+                    ImGui.TableNextColumn();
+                    ImGui.Text(trigger.Type.ToString());
+                    ImGui.TableNextColumn();
+                    ImGui.Text(trigger.EventIds);
+                    ImGui.PopID();
+                }
+                ImGui.EndTable();
+            }
+        }
+        return changed;
+    }
+
+    private void RecordWwiseTriggerKeyEdit(ReeLib.Clip.NoHermiteKey key, object? oldValue, object newValue, FileHandle file)
+    {
+        UndoRedo.RecordCallbackSetter<ReeLib.Clip.NoHermiteKey, object?>(
+            null,
+            key,
+            oldValue,
+            newValue,
+            (target, value) => {
+                target.Value = value;
+                wwiseTriggerEditBuffers[target] = value?.ToString() ?? string.Empty;
+                            wwiseTriggerSourceSnapshots[target] = value?.ToString() ?? string.Empty;
+                file.Modified = true;
+            },
+            $"Wwise TriggerID {System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key)}",
+            EditorWindow.CurrentWindow);
+    }
+
+    private static string GetWwiseSourceKindLabel(WwiseAudioSourceKind kind) => kind switch {
+        WwiseAudioSourceKind.Voice => "VO",
+        WwiseAudioSourceKind.Sfx => "SFX",
+        _ => "Other",
+    };
+
+    private string GetCompactWwiseAudioStatus()
+    {
+        if (!wwiseAnimationAudioEnabled) return "Off";
+        if (wwiseAudioStatus.Contains("unavailable", StringComparison.OrdinalIgnoreCase)
+            || wwiseAudioStatus.Contains("failed", StringComparison.OrdinalIgnoreCase)) return "Unavailable · see Log";
+        if (wwiseAudioStatus.Contains("prepar", StringComparison.OrdinalIgnoreCase)
+            || wwiseAudioStatus.Contains("updating", StringComparison.OrdinalIgnoreCase)) return "Preparing…";
+        if (wwiseAudioStatus.StartsWith("Ready", StringComparison.OrdinalIgnoreCase)
+            || wwiseAudioStatus.StartsWith("Playing", StringComparison.OrdinalIgnoreCase)) return "Ready";
+        return wwiseAudioStatus.Length > 28 ? wwiseAudioStatus[..25] + "…" : wwiseAudioStatus;
+    }
+
+    private void StartWwiseAudioAtCurrentFrame()
+    {
+        var animator = PrimaryAnimator;
+        if (!wwiseAnimationAudioEnabled || animator?.ActiveMotion == null) return;
+        wwiseAnimationAudioPreview ??= new WwiseAnimationAudioPreview(Workspace);
+        StopWwiseAudioPreparation();
+        var cancellation = new CancellationTokenSource();
+        wwiseAudioPreparationCancellation = cancellation;
+        var generation = ++wwiseAudioPreparationGeneration;
+        var startFrame = animator.CurrentFrame;
+        lastWwiseTriggerKeySignature = WwiseAnimationAudioPreview.GetTriggerKeySignature(animator.ActiveMotion);
+        wwiseKeyRefreshPending = false;
+        var shouldResume = true;
+        foreach (var context in meshContexts) context.Animator?.Pause();
+        wwiseAudioStatus = "Preparing event audio…";
+        var window = EditorWindow.CurrentWindow;
+        var motion = animator.ActiveMotion;
+        var frameRate = animator.FrameRate;
+        var speed = playbackSpeed;
+        var mode = wwiseAnimationAudioMode;
+        var sourceProfiles = new Dictionary<string, WwiseSourceMixProfile>(wwiseSourceMixProfiles, StringComparer.OrdinalIgnoreCase);
+        var token = cancellation.Token;
+        _ = Task.Run(async () => {
+            try {
+                var timeline = await wwiseAnimationAudioPreview.PrepareAsync(motion, frameRate, speed, startFrame, mode, sourceProfiles, token);
+                window?.InvokeFromUIThread(() => {
+                    if (generation != wwiseAudioPreparationGeneration || cancellation.IsCancellationRequested || !wwiseAnimationAudioEnabled) return;
+                    if (ReferenceEquals(wwiseAudioPreparationCancellation, cancellation)) {
+                        wwiseAudioPreparationCancellation = null;
+                        cancellation.Dispose();
+                    }
+                    if (!wwiseAnimationAudioPreview.Play(timeline, loop: true)) {
+                        wwiseAudioStatus = "Windows could not play the prepared audio.";
+                    } else {
+                        wwiseAudioStatus = wwiseAnimationAudioPreview.Status;
+                        if (shouldResume) foreach (var context in meshContexts) context.Animator?.Play();
+                    }
+                });
+            } catch (OperationCanceledException) {
+                // A transport or seek action replaced this preparation.
+            } catch (Exception e) {
+                window?.InvokeFromUIThread(() => {
+                    if (generation != wwiseAudioPreparationGeneration) return;
+                    if (ReferenceEquals(wwiseAudioPreparationCancellation, cancellation)) {
+                        wwiseAudioPreparationCancellation = null;
+                        cancellation.Dispose();
+                    }
+                    wwiseAudioStatus = "Wwise preview unavailable: " + e.Message;
+                    if (shouldResume) foreach (var context in meshContexts) context.Animator?.Play();
+                });
+            }
+        });
+    }
+
+    private void ScheduleWwiseAudioRefresh()
+    {
+        if (!wwiseAnimationAudioEnabled) return;
+        if (!wwiseKeyRefreshPending) {
+            StopWwiseAudioPreparation(clearKeyRefresh: false);
+            foreach (var context in meshContexts) context.Animator?.Pause();
+            wwiseKeyRefreshPending = true;
+        }
+        wwiseKeyRefreshDelay = 0.28f;
+        wwiseAudioStatus = "Mix settings changed · updating audio…";
+    }
+
+    private void StopWwiseAudioPreparation(bool clearKeyRefresh = true)
+    {
+        ++wwiseAudioPreparationGeneration;
+        if (clearKeyRefresh) wwiseKeyRefreshPending = false;
+        wwiseAudioPreparationCancellation?.Cancel();
+        wwiseAudioPreparationCancellation?.Dispose();
+        wwiseAudioPreparationCancellation = null;
+        wwiseAnimationAudioPreview?.Stop();
     }
 
     public void SetAnimation(string animlist)
@@ -1841,6 +2224,25 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
             if (anim.Animations.Any()) {
                 anim.SetActiveMotion(anim.Animations[0]);
             }
+        }
+    }
+
+    internal void OnAnimationSourceFileReplaced(FileHandle previousHandle, FileHandle replacementHandle)
+    {
+        var replacementPath = replacementHandle.TargetPath ?? replacementHandle.Filepath;
+        var reloaded = false;
+        foreach (var context in meshContexts) {
+            var animator = context.Animator;
+            if (animator == null || !ReferenceEquals(animator.File, previousHandle)) continue;
+            var activeMotionName = animator.ActiveMotion?.Name;
+            animator.LoadAnimationList(replacementPath);
+            if (!string.IsNullOrWhiteSpace(activeMotionName)) animator.SetActiveMotion(activeMotionName);
+            reloaded = true;
+        }
+        if (reloaded) {
+            wwiseTriggerEditBuffers.Clear();
+            wwiseTriggerSourceSnapshots.Clear();
+            StopWwiseAudioPreparation();
         }
     }
 
@@ -1865,6 +2267,11 @@ public class MeshViewer : FileEditor, IDisposable, IFocusableFileHandleReference
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing) {
+            StopWwiseAudioPreparation();
+            wwiseAnimationAudioPreview?.Dispose();
+            wwiseAnimationAudioPreview = null;
+        }
         Handle?.References.Remove(this);
         if (scene != null) {
             scene.Root.Controller.CameraModeChanged -= SaveMeshViewerCameraMode;

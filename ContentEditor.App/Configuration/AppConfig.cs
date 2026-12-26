@@ -60,6 +60,8 @@ public class AppConfig : Singleton<AppConfig>
         public const string BookmarksFilepath = "bookmarks_path";
         public const string ResourcesFilepath = "resources_path";
         public const string ExternalTextEditor = "external_text_editor";
+        public const string VgmstreamCliPath = "vgmstream_cli_path";
+        public const string WwiserPath = "wwiser_path";
         public const string WindowRect = "window_rect";
         public const string PauseAnimPlayerOnSeek = "pause_anim_player_on_seek";
         public const string UseFullscreenAnimPlayback = "use_fullscreen_anim_playback";
@@ -154,6 +156,7 @@ public class AppConfig : Singleton<AppConfig>
         public const string GameExtractPath = "game_extract_path";
         public const string RszJsonPath = "rsz_json_path";
         public const string FilelistPath = "file_list_path";
+        public const string WwiseNamesPath = "wwise_names_path";
     }
 
     private class AppGameConfig
@@ -165,6 +168,7 @@ public class AppConfig : Singleton<AppConfig>
 
         public string? filelist;
         public string? rszJson;
+        public string? wwiseNamesPath;
     }
 
     private static readonly ReaderWriterLockSlim _lock = new ReaderWriterLockSlim();
@@ -332,6 +336,8 @@ public class AppConfig : Singleton<AppConfig>
     public readonly ClassSettingWrapper<string> ResourcesFilepath = new ClassSettingWrapper<string>(Keys.ResourcesFilepath, _lock, () => ResourceRepository.LocalResourceRepositoryFolder);
     public readonly ClassSettingWrapper<string> Theme = new ClassSettingWrapper<string>(Keys.Theme, _lock, () => "default");
     public readonly ClassSettingWrapper<string> ExternalTextEditor = new ClassSettingWrapper<string>(Keys.ExternalTextEditor, _lock);
+    public readonly ClassSettingWrapper<string> VgmstreamCliPath = new ClassSettingWrapper<string>(Keys.VgmstreamCliPath, _lock);
+    public readonly ClassSettingWrapper<string> WwiserPath = new ClassSettingWrapper<string>(Keys.WwiserPath, _lock);
     public readonly SettingWrapper<int> UnpackMaxThreads = new SettingWrapper<int>(Keys.UnpackMaxThreads, _lock, 4);
     public readonly SettingWrapper<ReeLib.via.Color> BackgroundColor = new SettingWrapper<ReeLib.via.Color>(Keys.BackgroundColor, _lock, new ReeLib.via.Color(115, 140, 153, 255));
     public readonly SettingWrapper<ReeLib.via.Color> MeshHighlightColor = new SettingWrapper<ReeLib.via.Color>(Keys.MeshHighlightColor, _lock, new ReeLib.via.Color(255, 128, 0, 150));
@@ -470,6 +476,8 @@ public class AppConfig : Singleton<AppConfig>
     public void SetGameRszJsonPath(GameIdentifier game, string path) => SetForGameAndSave(game.name, path, (cfg, val) => cfg.rszJson = val);
     public string? GetGameFilelist(GameIdentifier game) => _lock.Read(() => gameConfigs.GetValueOrDefault(game.name)?.filelist);
     public void SetGameFilelist(GameIdentifier game, string path) => SetForGameAndSave(game.name, path, (cfg, val) => cfg.filelist = val);
+    public string? GetGameWwiseNamesPath(GameIdentifier game) => _lock.Read(() => gameConfigs.GetValueOrDefault(game.name)?.wwiseNamesPath);
+    public void SetGameWwiseNamesPath(GameIdentifier game, string? path) => SetForGameAndSave(game.name, path, (cfg, val) => cfg.wwiseNamesPath = val);
     public string? GetGameExecutablePath(GameIdentifier game) => _lock.Read(() => gameConfigs.GetValueOrDefault(game.name)?.gameExe);
     public void SetGameExecutablePath(GameIdentifier game, string path) => SetForGameAndSave(game.name, path, (cfg, val) => cfg.gameExe = val);
     public Platform GetGamePlatform(GameIdentifier game) => _lock.Read(() => gameConfigs.GetValueOrDefault(game.name)?.platform ?? Platform.Unknown);
@@ -567,6 +575,8 @@ public class AppConfig : Singleton<AppConfig>
             (Keys.BookmarksFilepath, instance.BookmarksFilepath.value?.ToString() ?? "", null),
             (Keys.ResourcesFilepath, instance.ResourcesFilepath.value?.ToString() ?? "", null),
             (Keys.ExternalTextEditor, instance.ExternalTextEditor.value?.ToString() ?? "", null),
+            (Keys.VgmstreamCliPath, instance.VgmstreamCliPath.value?.ToString() ?? "", null),
+            (Keys.WwiserPath, instance.WwiserPath.value?.ToString() ?? "", null),
             (Keys.BundleCustomBaseTargetPath, instance.BundleCustomBaseTargetPath.value?.ToString() ?? "", null),
             (Keys.Theme, instance.Theme.value?.ToString() ?? "", null),
             (Keys.BackgroundColor, instance.BackgroundColor.value.ToString(), null),
@@ -697,6 +707,9 @@ public class AppConfig : Singleton<AppConfig>
             if (!string.IsNullOrEmpty(data.rszJson)) {
                 items.Add((Keys.RszJsonPath, data.rszJson, game));
             }
+            if (!string.IsNullOrEmpty(data.wwiseNamesPath)) {
+                items.Add((Keys.WwiseNamesPath, data.wwiseNamesPath, game));
+            }
         }
         IniFile.WriteToFile(IniFilepath, items);
     }
@@ -775,6 +788,12 @@ public class AppConfig : Singleton<AppConfig>
                             break;
                         case Keys.ExternalTextEditor:
                             ExternalTextEditor.value = ReadString(value);
+                            break;
+                        case Keys.VgmstreamCliPath:
+                            VgmstreamCliPath.value = ReadString(value);
+                            break;
+                        case Keys.WwiserPath:
+                            WwiserPath.value = ReadString(value);
                             break;
                         case Keys.BundleCustomBaseTargetPath:
                             BundleCustomBaseTargetPath.value = ReadString(value);
@@ -1024,6 +1043,9 @@ public class AppConfig : Singleton<AppConfig>
                             break;
                         case Keys.FilelistPath:
                             config.filelist = value;
+                            break;
+                        case Keys.WwiseNamesPath:
+                            config.wwiseNamesPath = value;
                             break;
                     }
                 }

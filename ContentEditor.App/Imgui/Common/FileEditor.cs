@@ -276,6 +276,7 @@ public abstract class FileEditor : IWindowHandler, IRectWindow, IDisposable, IFo
 
         Logger.Info("File saved to " + savePath);
         if (replaceFileHandle) {
+            var previousHandle = Handle;
             beforeReplaceAction?.Invoke();
             DisconnectFile();
             if (Handle.References.Count == 0) {
@@ -288,6 +289,11 @@ public abstract class FileEditor : IWindowHandler, IRectWindow, IDisposable, IFo
                 Handle = newHandle;
                 ConnectFile();
                 OnFileChanged();
+                foreach (var imWindow in EditorWindow.CurrentWindow?.ActiveImguiWindows ?? []) {
+                    if (imWindow.Context.uiHandler is ContentEditor.App.MeshViewer meshViewer) {
+                        meshViewer.OnAnimationSourceFileReplaced(previousHandle, newHandle);
+                    }
+                }
             }
         }
 

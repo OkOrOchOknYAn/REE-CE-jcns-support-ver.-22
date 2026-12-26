@@ -40,8 +40,13 @@ public class AppUIService(EditorWindow defaultWindow, ContentWorkspace workspace
         ResourcePathPicker.SaveFileToBundle(workspace, realFile, (savePath, localPath, nativePath) => {
             var saved = realFile.Save(workspace, savePath);
             // current file will get closed after this method, re-open the newly saved file so it stays under open files
-            MainLoop.Instance.InvokeFromUIThread(() => {
-                workspace.ResourceManager.TryGetOrLoadFile(nativePath, out _);
+            if (saved) window.InvokeFromUIThread(() => {
+                if (!workspace.ResourceManager.TryGetOrLoadFile(nativePath, out var replacement)) return;
+                foreach (var imWindow in window.ActiveImguiWindows) {
+                    if (imWindow.Context.uiHandler is ContentEditor.App.MeshViewer meshViewer) {
+                        meshViewer.OnAnimationSourceFileReplaced(realFile, replacement);
+                    }
+                }
             });
             return saved;
         }, closeFile: true);
